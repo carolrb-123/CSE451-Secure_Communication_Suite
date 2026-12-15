@@ -31,3 +31,5 @@ __pycache__/
 
 # Environment variables
 .env
+docs/
+pytest_output.txt
