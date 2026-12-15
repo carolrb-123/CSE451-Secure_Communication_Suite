@@ -1,17 +1,18 @@
 """Secure TCP communication for Secure Communication Suite."""
 
-import hashlib
 import hmac
 import json
 import os
 import socket
 import struct
+import threading
 from pathlib import Path
 
 from Crypto.PublicKey import RSA
 
 from .block_cipher import decrypt, encrypt, generate_key
 from .errors import AuthenticationError, ProtocolError
+from .hashing import sha256, sha256_file
 from .public_key import sign, verify, wrap_key, unwrap_key
 
 
@@ -66,9 +67,9 @@ def _fingerprint(pem: bytes) -> str:
             "Expected public key, received private key"
         )
 
-    digest = hashlib.sha256(
+    digest = sha256(
         key.public_key().export_key(format="DER")
-    ).hexdigest().upper()
+    ).hex().upper()
 
     return ":".join(
         digest[i:i + 2]
@@ -128,6 +129,9 @@ class SecureServer:
         self.receive_dir = Path(receive_dir)
         self.server_socket = None
         self._running = False
+        self._client_lock = threading.Lock()
+        self._client_connections: set[socket.socket] = set()
+        self._client_threads: set[threading.Thread] = set()
 
     def serve_forever(self):
         """Start accepting client connections."""
@@ -156,22 +160,44 @@ class SecureServer:
 
         try:
             while self._running:
-                conn, address = self.server_socket.accept()
-
                 try:
-                    self._handle_client(conn)
+                    conn, address = self.server_socket.accept()
+                except OSError:
+                    if not self._running:
+                        break
+                    raise
 
-                except Exception as exc:
-                    print(
-                        f"Rejected connection from {address}: {exc}"
-                    )
-
-                finally:
+                if not self._running:
                     conn.close()
+                    break
+
+                client_thread = threading.Thread(
+                    target=self._handle_connection,
+                    args=(conn, address),
+                    daemon=True,
+                )
+                try:
+                    with self._client_lock:
+                        self._client_connections.add(conn)
+                        self._client_threads.add(client_thread)
+                        client_thread.start()
+                except Exception:
+                    with self._client_lock:
+                        self._client_connections.discard(conn)
+                        self._client_threads.discard(client_thread)
+                    conn.close()
+                    raise
 
         finally:
-            self.server_socket.close()
+            self._running = False
+            if self.server_socket is not None:
+                self.server_socket.close()
             self.server_socket = None
+            self._close_client_connections()
+            with self._client_lock:
+                client_threads = tuple(self._client_threads)
+            for client_thread in client_threads:
+                client_thread.join()
 
     def stop(self):
         """Stop the listening server."""
@@ -179,6 +205,33 @@ class SecureServer:
 
         if self.server_socket:
             self.server_socket.close()
+
+        self._close_client_connections()
+
+    def _close_client_connections(self):
+        with self._client_lock:
+            connections = tuple(self._client_connections)
+
+        for conn in connections:
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def _handle_connection(self, conn, address):
+        try:
+            self._handle_client(conn)
+        except Exception as exc:
+            print(f"Rejected connection from {address}: {exc}")
+        finally:
+            try:
+                conn.close()
+            finally:
+                with self._client_lock:
+                    self._client_connections.discard(conn)
+                    self._client_threads.discard(
+                        threading.current_thread()
+                    )
 
     def _handle_client(self, conn):
         """Perform handshake, authentication and session handling."""
@@ -327,7 +380,6 @@ class SecureServer:
             target.name + ".part"
         )
 
-        digest = hashlib.sha256()
         total = 0
 
         try:
@@ -349,7 +401,6 @@ class SecureServer:
                             )
 
                         output.write(data)
-                        digest.update(data)
 
                     elif block.startswith(b"END:"):
                         expected = block[4:].decode("ascii")
@@ -360,7 +411,7 @@ class SecureServer:
                             "Invalid file-transfer frame"
                         )
 
-            actual = digest.hexdigest()
+            actual = sha256_file(str(temporary)).hex()
 
             if not hmac.compare_digest(actual, expected):
                 raise ProtocolError(
@@ -541,7 +592,7 @@ class SecureClient:
         if not source.is_file():
             raise FileNotFoundError(source)
 
-        digest = hashlib.sha256()
+        hexdigest = sha256_file(str(source)).hex()
         size = 0
 
         send_frame(
@@ -563,7 +614,6 @@ class SecureClient:
                 if not chunk:
                     break
 
-                digest.update(chunk)
                 size += len(chunk)
 
                 send_frame(
@@ -573,8 +623,6 @@ class SecureClient:
                         b"CHUNK:" + chunk
                     )
                 )
-
-        hexdigest = digest.hexdigest()
 
         send_frame(
             self.sock,

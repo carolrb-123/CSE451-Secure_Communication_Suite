@@ -4,6 +4,7 @@ __pycache__/
 
 # Virtual environment
 .venv/
+.venv312/
 venv/
 
 # Pytest cache
@@ -31,3 +32,5 @@ __pycache__/
 
 # Environment variables
 .env
+docs/
+pytest_output.txt
