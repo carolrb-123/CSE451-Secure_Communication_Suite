@@ -1,5 +1,10 @@
 import pytest
 
+from securecomm.block_cipher import (
+    decrypt as aes_decrypt,
+    encrypt as aes_encrypt,
+    generate_key,
+)
 from securecomm.public_key import (
     generate_keypair,
     encrypt,
@@ -68,3 +73,21 @@ def test_wrap_unwrap_key(rsa_keys, sample_key):
 
     assert recovered == sample_key
     assert wrapped != sample_key
+
+
+def test_wrapped_session_key_encrypts_and_authenticates_data(rsa_keys, sample_data):
+    private_pem, public_pem = rsa_keys
+    session_key = generate_key()
+
+    wrapped_key = wrap_key(public_pem, session_key)
+    recovered_key = unwrap_key(private_pem, wrapped_key)
+    ciphertext = aes_encrypt(recovered_key, sample_data)
+
+    assert recovered_key == session_key
+    assert aes_decrypt(session_key, ciphertext) == sample_data
+
+    tampered_ciphertext = bytearray(ciphertext)
+    tampered_ciphertext[-1] ^= 1
+
+    with pytest.raises(DecryptionError):
+        aes_decrypt(session_key, bytes(tampered_ciphertext))

@@ -105,12 +105,15 @@ def create_parser():
     # Peer trust
     p = sub.add_parser(
         "trust",
-        help="Trust a peer after fingerprint verification"
+        help="Import and verify a peer key (prompts for missing values)"
     )
 
-    p.add_argument("--peer", required=True)
-    p.add_argument("--public-key", required=True)
-    p.add_argument("--fingerprint", required=True)
+    p.add_argument("--peer")
+    p.add_argument("--public-key")
+    p.add_argument(
+        "--fingerprint",
+        help="Expected fingerprint verified with the peer over a separate channel",
+    )
 
     # Server
     p = sub.add_parser(
@@ -175,25 +178,45 @@ def _register(username, keystore):
 def _trust(args, keystore):
     """Import and trust a peer public key."""
 
-    public_pem = Path(args.public_key).read_bytes()
+    peer = args.peer or input("Peer name: ").strip()
+    if not peer:
+        raise ValueError("Peer name cannot be empty")
+
+    public_key_path = args.public_key or input(
+        "Path to peer public key PEM: "
+    ).strip()
+    if not public_key_path:
+        raise ValueError("Public key path cannot be empty")
+
+    public_pem = Path(public_key_path).read_bytes()
 
     keystore.import_peer_public_key(
-        args.peer,
+        peer,
         public_pem
     )
 
     actual = keystore.get_peer_fingerprint(
-        args.peer
+        peer
     )
 
     print("Imported fingerprint:", actual)
+    expected_fingerprint = args.fingerprint
+    if expected_fingerprint is None:
+        print(
+            "Verify this fingerprint with the peer over a separate trusted channel."
+        )
+        expected_fingerprint = input(
+            "Verified SHA-256 fingerprint: "
+        ).strip()
+    if not expected_fingerprint:
+        raise ValueError("Fingerprint cannot be empty")
 
     keystore.trust_peer(
-        args.peer,
-        args.fingerprint
+        peer,
+        expected_fingerprint
     )
 
-    print(f"Peer {args.peer!r} trusted successfully.")
+    print(f"Peer {peer!r} trusted successfully.")
 
 
 def _serve(args, keystore):
