@@ -1,93 +1,330 @@
-import argparse
+"""Command-line interface for Secure Communication Suite."""
 
-from .hashing import sha256_file
-from .block_cipher import generate_key, encrypt_file, decrypt_file
+import argparse
 from getpass import getpass
 from pathlib import Path
+
+from .block_cipher import (
+    decrypt_file,
+    encrypt_file,
+    generate_key
+)
 from .errors import SecureCommError
+from .hashing import sha256_file
+
+
+KEYSTORE_DIR = Path("keystore")
+KEYSTORE_PATH = KEYSTORE_DIR / "keystore.db"
+USER_DB_PATH = Path("users.json")
 
 
 def open_keystore():
-    """Open or create the encrypted key store."""
+    """Open or create the encrypted local key store."""
+
     from .key_management import KeyStore
 
-    store_dir = Path("keystore")
-    store_dir.mkdir(exist_ok=True)
+    KEYSTORE_DIR.mkdir(
+        parents=True,
+        exist_ok=True
+    )
 
-    password = getpass("Enter keystore master password: ")
+    password = getpass(
+        "Keystore master password: "
+    )
 
     return KeyStore(
-        str(store_dir / "keystore.db"),
+        str(KEYSTORE_PATH),
         password
     )
 
-def create_parser() -> argparse.ArgumentParser:
-    """Create the command-line argument parser."""
+
+def create_parser():
+    """Create CLI argument parser."""
 
     parser = argparse.ArgumentParser(
         prog="securecomm",
         description="Secure Communication Suite"
     )
 
-    subparsers = parser.add_subparsers(
+    sub = parser.add_subparsers(
         dest="command",
         required=True
     )
 
-    # 1. Key generation
-    keygen = subparsers.add_parser("keygen")
-    keygen.add_argument("--name", required=True)
+    # Key generation
+    p = sub.add_parser(
+        "keygen",
+        help="Generate an AES key"
+    )
+    p.add_argument("--name", required=True)
 
-    # 2. File encryption
-    encrypt = subparsers.add_parser("encrypt")
-    encrypt.add_argument("--key-name", required=True)
-    encrypt.add_argument("--in", dest="in_path", required=True)
-    encrypt.add_argument("--out", dest="out_path", required=True)
+    # Encryption and decryption
+    for name in ("encrypt", "decrypt"):
+        p = sub.add_parser(name)
 
-    # 3. File decryption
-    decrypt = subparsers.add_parser("decrypt")
-    decrypt.add_argument("--key-name", required=True)
-    decrypt.add_argument("--in", dest="in_path", required=True)
-    decrypt.add_argument("--out", dest="out_path", required=True)
+        p.add_argument(
+            "--key-name",
+            required=True
+        )
 
-    # 4. File hashing
-    hash_parser = subparsers.add_parser("hash")
-    hash_parser.add_argument("--in", dest="in_path", required=True)
+        p.add_argument(
+            "--in",
+            dest="in_path",
+            required=True
+        )
 
-    # 5. User registration
-    register = subparsers.add_parser("register")
-    register.add_argument("--user", required=True)
+        p.add_argument(
+            "--out",
+            dest="out_path",
+            required=True
+        )
 
-    # 6. Start server
-    serve = subparsers.add_parser("serve")
-    serve.add_argument("--port", type=int, required=True)
+    # Hashing
+    p = sub.add_parser(
+        "hash",
+        help="Calculate file SHA-256 digest"
+    )
 
-    # 7. Connect to server
-    connect = subparsers.add_parser("connect")
-    connect.add_argument("--host", required=True)
-    connect.add_argument("--port", type=int, required=True)
-    connect.add_argument("--user", required=True)
+    p.add_argument(
+        "--in",
+        dest="in_path",
+        required=True
+    )
+
+    # Registration
+    p = sub.add_parser(
+        "register",
+        help="Register a user and create RSA keys"
+    )
+
+    p.add_argument(
+        "--user",
+        required=True
+    )
+
+    # Peer trust
+    p = sub.add_parser(
+        "trust",
+        help="Trust a peer after fingerprint verification"
+    )
+
+    p.add_argument("--peer", required=True)
+    p.add_argument("--public-key", required=True)
+    p.add_argument("--fingerprint", required=True)
+
+    # Server
+    p = sub.add_parser(
+        "serve",
+        help="Start secure server"
+    )
+
+    p.add_argument(
+        "--host",
+        default="0.0.0.0"
+    )
+
+    p.add_argument(
+        "--port",
+        type=int,
+        required=True
+    )
+
+    # Client
+    p = sub.add_parser(
+        "connect",
+        help="Connect to secure server"
+    )
+
+    p.add_argument("--host", required=True)
+    p.add_argument("--port", type=int, required=True)
+    p.add_argument("--user", required=True)
 
     return parser
 
 
+def _register(username, keystore):
+    """Register user and generate RSA key pair."""
 
-def main() -> None:
-    """Execute the selected CLI command."""
+    from .authentication import UserStore
+
+    password = getpass(
+        "Choose password (at least 15 characters): "
+    )
+
+    confirmation = getpass(
+        "Confirm password: "
+    )
+
+    if password != confirmation:
+        raise ValueError("Passwords do not match")
+
+    users = UserStore(str(USER_DB_PATH))
+    users.register(username, password)
+
+    public_pem = keystore.generate_and_store_keypair(
+        username
+    )
+
+    public_file = KEYSTORE_DIR / f"{username}.public.pem"
+    public_file.write_bytes(public_pem)
+
+    print(f"Registered user: {username}")
+    print(f"Public key saved to: {public_file}")
+
+
+def _trust(args, keystore):
+    """Import and trust a peer public key."""
+
+    public_pem = Path(args.public_key).read_bytes()
+
+    keystore.import_peer_public_key(
+        args.peer,
+        public_pem
+    )
+
+    actual = keystore.get_peer_fingerprint(
+        args.peer
+    )
+
+    print("Imported fingerprint:", actual)
+
+    keystore.trust_peer(
+        args.peer,
+        args.fingerprint
+    )
+
+    print(f"Peer {args.peer!r} trusted successfully.")
+
+
+def _serve(args, keystore):
+    """Start the secure server."""
+
+    from .authentication import UserStore
+    from .network import SecureServer
+
+    if "server" not in keystore.list_keys():
+
+        public_pem = keystore.generate_and_store_keypair(
+            "server"
+        )
+
+        public_file = KEYSTORE_DIR / "server.public.pem"
+        public_file.write_bytes(public_pem)
+
+        print(
+            f"Server public key saved to: {public_file}"
+        )
+
+        print(
+            "Distribute this public key securely."
+        )
+
+    users = UserStore(str(USER_DB_PATH))
+
+    server = SecureServer(
+        args.host,
+        args.port,
+        users,
+        keystore
+    )
+
+    server.serve_forever()
+
+
+def _connect(args, keystore):
+    """Connect to server and provide interactive messaging."""
+
+    from .network import SecureClient
+
+    client = SecureClient(
+        args.host,
+        args.port,
+        keystore
+    )
+
+    password = getpass(
+        f"Password for {args.user}: "
+    )
+
+    try:
+        client.connect(
+            args.user,
+            password
+        )
+
+        print("Authenticated successfully.")
+        print("Enter messages to send.")
+        print("Use /file PATH to send a file.")
+        print("Use /quit to disconnect.")
+
+        while True:
+
+            try:
+                line = input("> ").strip()
+
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+
+            if not line:
+                continue
+
+            if line == "/quit":
+                break
+
+            if line.startswith("/file "):
+
+                path = line[6:].strip().strip('"')
+
+                result = client.send_file(path)
+
+                print(
+                    f"Sent {result['filename']} "
+                    f"({result['size']} bytes)."
+                )
+
+                print("SHA-256 integrity verified.")
+
+            else:
+                response = client.send_message(line)
+
+                print(
+                    response.get("message", response)
+                )
+
+    finally:
+        client.close()
+
+
+def main():
+    """Execute selected CLI command."""
+
     parser = create_parser()
     args = parser.parse_args()
 
     try:
+
+        # Hash does not require a keystore.
+        if args.command == "hash":
+            digest = sha256_file(args.in_path)
+            print(digest.hex())
+            return
+
+        keystore = open_keystore()
+
         if args.command == "keygen":
-            keystore = open_keystore()
-            key = generate_key()
 
-            keystore.store_key(args.name, key)
+            keystore.store_key(
+                args.name,
+                generate_key()
+            )
 
-            print(f"Key '{args.name}' generated and stored successfully.")
+            print(
+                f"AES key {args.name!r} generated and stored."
+            )
 
         elif args.command == "encrypt":
-            keystore = open_keystore()
+
             key = keystore.load_key(args.key_name)
 
             encrypt_file(
@@ -99,7 +336,7 @@ def main() -> None:
             print("File encrypted successfully.")
 
         elif args.command == "decrypt":
-            keystore = open_keystore()
+
             key = keystore.load_key(args.key_name)
 
             decrypt_file(
@@ -110,16 +347,25 @@ def main() -> None:
 
             print("File decrypted successfully.")
 
-        elif args.command == "hash":
-            digest = sha256_file(args.in_path)
-            print(digest.hex())
+        elif args.command == "register":
+            _register(args.user, keystore)
 
-        else:
-            parser.error(
-                f"Command '{args.command}' is not implemented yet."
-            )
+        elif args.command == "trust":
+            _trust(args, keystore)
 
-    except (SecureCommError, OSError, ValueError) as exc:
+        elif args.command == "serve":
+            _serve(args, keystore)
+
+        elif args.command == "connect":
+            _connect(args, keystore)
+
+    except (
+        SecureCommError,
+        OSError,
+        ValueError,
+        KeyError
+    ) as exc:
+
         parser.error(str(exc))
 
 
