@@ -7,8 +7,10 @@ import re
 import secrets
 import tempfile
 import threading
+import time
 
 from pathlib import Path
+import token
 
 import bcrypt
 
@@ -17,8 +19,10 @@ from .errors import AuthenticationError
 
 _FORMAT_VERSION = 1
 _BCRYPT_ROUNDS = 12
-_MIN_PASSWORD_LENGTH = 8
+_MIN_PASSWORD_LENGTH = 15
 _MAX_PASSWORD_BYTES = 72
+_SESSION_IDLE_TIMEOUT = 15 * 60       # 15 minutes
+_SESSION_ABSOLUTE_TIMEOUT = 8 * 60 * 60  # 8 hours
 
 
 class UserStore:
@@ -31,7 +35,7 @@ class UserStore:
         self._lock = threading.RLock()
 
         # Store only hashes of active session tokens.
-        self._sessions: dict[str, str] = {}
+        self._sessions: dict[str, dict] = {}
 
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -248,26 +252,29 @@ class UserStore:
         """Authenticate a user and return a random session token."""
 
         if not self.verify(username, password):
-            raise AuthenticationError(
-                "Invalid username or password"
-            )
+            raise AuthenticationError("Invalid username or password")
 
         username = self._validate_username(username)
 
         token = secrets.token_urlsafe(32)
 
-        # Store the token digest, not the original token.
         token_hash = hashlib.sha256(
             token.encode("utf-8")
         ).hexdigest()
 
+        current_time = time.monotonic()
+
         with self._lock:
-            self._sessions[token_hash] = username
+            self._sessions[token_hash] = {
+                "username": username,
+                "created_at": current_time,
+                "last_activity": current_time
+            }
 
         return token
 
     def validate_token(self, token: str) -> str | None:
-        """Return the username associated with a valid session token."""
+        """Return the username for a valid, non-expired session."""
 
         if not isinstance(token, str) or not token:
             return None
@@ -276,8 +283,27 @@ class UserStore:
             token.encode("utf-8")
         ).hexdigest()
 
+        current_time = time.monotonic()
+
         with self._lock:
-            return self._sessions.get(token_hash)
+            session = self._sessions.get(token_hash)
+
+            if session is None:
+                return None
+
+            idle_time = current_time - session["last_activity"]
+            session_age = current_time - session["created_at"]
+
+            if (
+                idle_time >= _SESSION_IDLE_TIMEOUT
+                or session_age >= _SESSION_ABSOLUTE_TIMEOUT
+            ):
+                del self._sessions[token_hash]
+                return None
+
+            session["last_activity"] = current_time
+
+            return session["username"]
 
     def logout(self, token: str) -> None:
         """Invalidate an existing session token."""
