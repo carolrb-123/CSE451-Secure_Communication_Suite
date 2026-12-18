@@ -36,7 +36,11 @@ def test_generate_key_is_random():
 
 # ---------- encrypt / decrypt ----------
 
-@pytest.mark.parametrize("data", [b"", b"a", b"hello world", os.urandom(1000), os.urandom(100_000)])
+@pytest.mark.parametrize(
+    "data",
+    [b"", b"a", b"hello world", os.urandom(1000), os.urandom(100_000)],
+    ids=["empty", "1b", "hello", "rand_1k", "rand_100k"],
+)
 def test_round_trip(key, data):
     assert bc.decrypt(key, bc.encrypt(key, data)) == data
 
